@@ -1,6 +1,6 @@
 # chain-test — DualKey + Chain Encoder 硬件验证
 
-属于项目 [[Chain BLE 滚轮鼠标]]。用 Arduino + M5Chain 库验证硬件工作正常，不发 BLE。
+用 Arduino + M5Chain 库验证 Chain DualKey + Chain Encoder 硬件工作正常，不发 BLE。
 
 ## 功能
 
