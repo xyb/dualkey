@@ -38,6 +38,12 @@ constexpr unsigned long RESCAN_INTERVAL_MS = 3000;
 constexpr unsigned long STATUS_INTERVAL_MS = 5000;
 constexpr uint8_t BLACKBOX_SIZE = 24;
 
+// Declared up here so the Arduino IDE's auto-generated function prototypes
+// (which it injects at the top of the file before user code) can reference
+// these types. Moving the definitions down causes "does not name a type".
+enum ChargeStatus : uint8_t { CHG_NOT_CHARGING = 0, CHG_CHARGING = 1, CHG_FULL = 2 };
+enum EncoderState : uint8_t { ENC_OK = 100, ENC_NONE = 91, ENC_READ_FAIL = 80 };
+
 BleKeyboard bleKeyboard("ChainScroll", "M5Stack", 100);
 Preferences blackboxPrefs;
 
@@ -63,7 +69,6 @@ bool key1Prev = false;
 bool key2Prev = false;
 bool lastBleConnected = false;
 unsigned long lastStatus = 0;
-uint8_t debugBatteryLevel = 100;
 unsigned long key1PressedAt = 0;
 unsigned long key2PressedAt = 0;
 unsigned long key1LastRepeat = 0;
@@ -116,8 +121,68 @@ static void printBlackbox() {
   }
 }
 
+// 64-sample average ADC read. Single analogRead() bounces ±50 mV on this board.
+// Matches M5DualKey-UserDemo (m5stack official) adc_detect.c sample-count = 64.
+static int readAdcAvg(int pin) {
+  long sum = 0;
+  for (int i = 0; i < 64; i++) sum += analogRead(pin);
+  return (int)(sum / 64);
+}
+
+// 1.51 = (51 kΩ + 100 kΩ) / 100 kΩ — official divider on VBAT / VBUS sense lines.
+// The CHRG sense line is NOT divided (read directly 0–3.3 V).
 static float readScaledAdc(int pin) {
-  return analogRead(pin) / 4095.0f * 3.3f * 1.51f;
+  return readAdcAvg(pin) / 4095.0f * 3.3f * 1.51f;
+}
+
+static float readChrgVolts() {
+  return readAdcAvg(PIN_ADC_CHRG) / 4095.0f * 3.3f;
+}
+
+// Official M5DualKey-UserDemo TP4057 charge-pin thresholds (mV):
+//   > 3000 = Not Charging   (1.9–3.0 V = Fully Charged, 1.4–1.9 V = Charging)
+static ChargeStatus chargeStatus() {
+  float mv = readChrgVolts() * 1000.0f;
+  if (mv > 3000.0f) return CHG_NOT_CHARGING;
+  if (mv > 1900.0f) return CHG_FULL;
+  if (mv > 1400.0f) return CHG_CHARGING;
+  return CHG_NOT_CHARGING;  // < 1.4 V = unknown, treat as not charging
+}
+
+static const char* chargeStatusStr(ChargeStatus s) {
+  switch (s) {
+    case CHG_FULL: return "full";
+    case CHG_CHARGING: return "charging";
+    default: return "off";
+  }
+}
+
+// Li-Po voltage → percent, official M5DualKey curve (linear interpolation),
+// separate charging-vs-discharging tables.
+static int computeBatteryPercent(float vbat, bool isCharging) {
+  struct Pt { float v; int p; };
+  static const Pt chrg[]    = {{3.40f, 0}, {3.61f, 25}, {3.88f, 50}, {4.12f, 75}, {4.20f, 100}};
+  static const Pt dischrg[] = {{3.33f, 0}, {3.55f, 25}, {3.81f, 50}, {4.07f, 75}, {4.20f, 100}};
+  const Pt* t = isCharging ? chrg : dischrg;
+  if (vbat <= t[0].v) return 0;
+  if (vbat >= t[4].v) return 100;
+  for (int i = 0; i < 4; i++) {
+    if (vbat >= t[i].v && vbat < t[i + 1].v) {
+      float rv = t[i + 1].v - t[i].v;
+      float rp = (float)(t[i + 1].p - t[i].p);
+      return (int)(t[i].p + (vbat - t[i].v) * rp / rv);
+    }
+  }
+  return 100;
+}
+
+// Push the real Li-Po percent to BLE Battery Service (was previously occupied
+// by encoder-detection diagnostic codes 100/91/90 — moved those to serial).
+static uint8_t lastBattPct = 255;  // sentinel forces first send
+static void updateBleBatteryLevel(uint8_t pct) {
+  if (pct == lastBattPct) return;
+  lastBattPct = pct;
+  bleKeyboard.setBatteryLevel(pct);
 }
 
 static const char* switchPosition() {
@@ -126,17 +191,19 @@ static const char* switchPosition() {
   return "MIDDLE";
 }
 
-static uint8_t computeDebugBatteryLevel() {
-  if (busLeft.has_encoder || busRight.has_encoder) return 100;
-  if (!busLeft.has_encoder && !busRight.has_encoder) return 91;
-  return 90;
+// Encoder-detection state, ex-`dbg_batt` codes. Reported in serial / blackbox
+// only — no longer hijacks the BLE Battery channel.
+static uint8_t encoderState = ENC_NONE;
+
+static uint8_t computeEncoderState() {
+  if (busLeft.has_encoder || busRight.has_encoder) return ENC_OK;
+  return ENC_NONE;
 }
 
-static void setDebugBatteryLevel(uint8_t level) {
-  if (level == debugBatteryLevel) return;
-  debugBatteryLevel = level;
-  bleKeyboard.setBatteryLevel(level);
-  Serial.printf("[DBG] BLE battery status code=%u\n", level);
+static void setEncoderState(uint8_t state) {
+  if (state == encoderState) return;
+  encoderState = state;
+  Serial.printf("[ENC] state=%u\n", state);
 }
 
 static void freeDeviceList(BusState& bs) {
@@ -243,7 +310,7 @@ static void pollEncoder(BusState& bs) {
       Serial.printf("[%s] encoder read failed repeatedly, rescan bus (status=%d)\n", bs.name, status);
       blackboxPrintf("read-fail", "%s st=%d sw=%s vb=%.2f vu=%.2f",
                      bs.name, status, switchPosition(), readScaledAdc(PIN_ADC_BATT), readScaledAdc(PIN_ADC_VBUS));
-      setDebugBatteryLevel(80);
+      setEncoderState(ENC_READ_FAIL);
       bs.has_encoder = false;
       bs.encoder_id = 0;
       bs.read_failures = 0;
@@ -332,19 +399,24 @@ static void printStatus() {
 
   if (millis() - lastStatus >= STATUS_INTERVAL_MS) {
     lastStatus = millis();
-    uint8_t level = computeDebugBatteryLevel();
-    if (level != debugBatteryLevel) setDebugBatteryLevel(level);
+    setEncoderState(computeEncoderState());
 
-    Serial.printf("[STATUS] ble=%s switch=%s right=%s left=%s reverse=%s dbg_batt=%u vbat=%.2f vbus=%.2f chg=%.2f\n",
+    float vbat = readScaledAdc(PIN_ADC_BATT);
+    float vbus = readScaledAdc(PIN_ADC_VBUS);
+    ChargeStatus cs = chargeStatus();
+    // If hardware says fully charged, force 100 % (matches M5DualKey-UserDemo).
+    uint8_t pct = (cs == CHG_FULL) ? 100
+                  : (uint8_t)computeBatteryPercent(vbat, cs == CHG_CHARGING);
+    updateBleBatteryLevel(pct);
+
+    Serial.printf("[STATUS] ble=%s switch=%s right=%s left=%s reverse=%s "
+                  "batt=%u%% vbat=%.2f vbus=%.2f chg=%s enc=%u\n",
                   connected ? "connected" : "advertising",
                   switchPosition(),
                   busRight.has_encoder ? "encoder" : "none",
                   busLeft.has_encoder ? "encoder" : "none",
                   reverseScroll ? "true" : "false",
-                  debugBatteryLevel,
-                  readScaledAdc(PIN_ADC_BATT),
-                  readScaledAdc(PIN_ADC_VBUS),
-                  analogRead(PIN_ADC_CHRG) / 4095.0f * 3.3f);
+                  pct, vbat, vbus, chargeStatusStr(cs), encoderState);
   }
 }
 
