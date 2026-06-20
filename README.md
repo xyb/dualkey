@@ -1,3 +1,5 @@
+<sub><b>🌐 English</b> · <a href="README.zh.md">中文</a></sub>
+
 # dualkey
 
 Firmware experiments for the M5Stack Chain DualKey and Chain Encoder.
